@@ -14,6 +14,8 @@
   "main": "index.js",
   "scripts": {
     "test": "tape test/*.js",
+    "test:window": "tape test/window-scheduler-test.js",
+    "verify:window": "node --expose-gc scripts/verify-window-gateway.cjs",
     "test:browser": "airtap test/cancel-long-running-jobs.js test/convenience-method-test.js test/date-convenience-methods-test.js test/range-test.js test/recurrence-rule-test.js test/schedule-cron-jobs.js test/start-end-test.js",
     "coveralls": "nyc report --reporter=lcov",
     "test:coverage": "nyc tape test/*.js",

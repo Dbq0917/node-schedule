@@ -234,6 +234,94 @@ const job = schedule.scheduleJob({ start: startTime, end: endTime, rule: '*/1 * 
 });
 ```
 
+### Clock-safe Five-minute Windows
+
+`createWindowScheduler()` adds an idempotent window layer for aggregation jobs such as
+a latency curve that runs every five minutes. Window identity is derived from the UTC
+epoch bucket, not from the process local timezone or the wall-clock value observed when
+the callback happens. The canonical `pointAt` is an aligned boundary such as
+`02:00:00.000Z`; the aggregated interval is `[pointAt - intervalMs, pointAt)`.
+
+```js
+const schedule = require('node-schedule');
+const { createWindowScheduler, aggregateLatencyWindow } = schedule;
+
+const gateway = createWindowScheduler({
+  jobId: 'inference-gateway-latency',
+  intervalMs: 5 * 60 * 1000,
+  tickIntervalMs: 1000,
+  maxCatchUpWindowsAfterJump: 1,
+  handler: async (context) => {
+    const logs = await readLogs(context.windowStart, context.pointAt);
+    return aggregateLatencyWindow(logs, { field: 'latencyMs' });
+  },
+  publish: async (result, context) => {
+    await curveWriter.write({
+      idempotencyKey: context.idempotencyKey,
+      windowKey: context.windowKey,
+      pointAt: context.pointAt,
+      points: result.points
+    });
+  }
+});
+
+gateway.on('clock-jump', (observation) => {
+  logger.warn('clock correction detected', observation);
+});
+gateway.on('error', (error, metadata) => {
+  logger.error('window failed', { error, metadata });
+});
+
+gateway.start();
+```
+
+The thin `scheduleWindowJob()` adapter creates the node-schedule job and wires each cron
+`fireDate` into the same guard:
+
+```js
+const gateway = schedule.scheduleWindowJob({
+  jobId: 'inference-gateway-latency',
+  spec: '*/5 * * * *',
+  timezone: 'Asia/Shanghai',
+  handler: async (context) => { /* aggregate one window */ },
+  publish: async (point, context) => { /* write with context.idempotencyKey */ }
+});
+```
+
+It starts the monotonic-clock watchdog by default; set `startWatchdog: false` when an
+external supervisor already drives `tick()`.
+
+The coordinator serializes window execution, coalesces duplicate triggers for the same
+`jobId + windowKey`, and commits the key only after the handler and optional publisher
+succeed. A failed window releases its claim so the next tick can retry it. Wall-clock
+jumps are detected by comparing wall time with a monotonic clock. A clock correction
+enqueues at most the nearest aligned window; ordinary missed windows are still planned
+in order without creating concurrent catch-up runs.
+
+For a daily rule such as `02:00`, always set an explicit business timezone with
+`rule.tz = 'Asia/Shanghai'` (or pass `tz` to the cron/object spec). A rule without `tz`
+uses each host's local timezone, so a UTC host and a `Asia/Shanghai` host resolve the
+same local expression to different absolute instants. The five-minute window key itself
+remains timezone-independent.
+
+The built-in store is in-process and bounded. It protects one process from clock-storm
+duplicates. For multiple machines sharing one output sink, give each point the stable
+`idempotencyKey` shown above and deduplicate in the sink, or supply a shared store with
+`claim(key, metadata)`, `commit(key, metadata)`, and `release(key)` methods.
+
+The latency helper makes one pass over records for count, sum, min, max, and percentiles,
+then sorts a compact `Float64Array` copy. `groupLatencyByMinute()` returns one statistic
+set per canonical minute. Run the focused checks with:
+
+```sh
+npm run test:window
+npm run verify:window
+```
+
+The verification script simulates 726 duplicate triggers, forward/backward clock
+corrections, six `TZ=Asia/Shanghai`/`TZ=UTC` processes, a 120,000-record aggregation
+benchmark, and the 180 MB RSS guard.
+
 ### Graceful Shutdown.
 You can shutdown jobs gracefully.  
 `gracefulShutdown()` will cancel all jobs and return Promise.  
